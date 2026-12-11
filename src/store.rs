@@ -16,6 +16,8 @@ pub struct Settings {
     pub video_aspect: String,
     pub video_resolution: String,
     pub video_seconds: u32,
+    pub audio_model: usize,
+    pub audio_voice: String,
 }
 
 impl Default for Settings {
@@ -31,6 +33,8 @@ impl Default for Settings {
             video_aspect: "16:9".into(),
             video_resolution: "720p".into(),
             video_seconds: 5,
+            audio_model: 0,
+            audio_voice: "Kore".into(),
         }
     }
 }
@@ -68,6 +72,39 @@ pub struct Info {
     pub prompt: String,
     pub model: String,
     pub aspect: String,
+    /// Lyrics or other text that came back with the file.
+    pub notes: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Media {
+    Image,
+    Video,
+    Audio,
+}
+
+impl Media {
+    pub fn of_ext(ext: &str) -> Media {
+        match ext {
+            "mp4" => Media::Video,
+            "wav" | "mp3" | "ogg" => Media::Audio,
+            _ => Media::Image,
+        }
+    }
+
+    pub fn of(path: &std::path::Path) -> Media {
+        Media::of_ext(path.extension().and_then(|e| e.to_str()).unwrap_or_default())
+    }
+
+    pub fn dir(self) -> PathBuf {
+        match self {
+            Media::Image => dirs::picture_dir(),
+            Media::Video => dirs::video_dir(),
+            Media::Audio => dirs::audio_dir(),
+        }
+        .unwrap_or_default()
+        .join("AI Studio")
+    }
 }
 
 pub fn output_dir() -> PathBuf {
@@ -78,12 +115,12 @@ pub fn video_dir() -> PathBuf {
     dirs::video_dir().unwrap_or_default().join("AI Studio")
 }
 
-pub fn is_video(path: &std::path::Path) -> bool {
-    path.extension().and_then(|e| e.to_str()) == Some("mp4")
+pub fn audio_dir() -> PathBuf {
+    Media::Audio.dir()
 }
 
 fn dir_for(ext: &str) -> PathBuf {
-    if ext == "mp4" { video_dir() } else { output_dir() }
+    Media::of_ext(ext).dir()
 }
 
 pub fn save_picture(ext: &str, bytes: &[u8], info: &Info) -> std::io::Result<PathBuf> {
@@ -128,10 +165,11 @@ pub fn make_thumb(video: &std::path::Path) {
 
 /// What to draw for a file: the file itself, or a video's still frame if it has one.
 pub fn preview(path: &std::path::Path) -> Option<PathBuf> {
-    if !is_video(path) {
-        return Some(path.to_path_buf());
+    match Media::of(path) {
+        Media::Image => Some(path.to_path_buf()),
+        Media::Video => Some(thumb_path(path)).filter(|t| t.exists()),
+        Media::Audio => None,
     }
-    Some(thumb_path(path)).filter(|t| t.exists())
 }
 
 pub fn remove(path: &std::path::Path) {
@@ -140,15 +178,15 @@ pub fn remove(path: &std::path::Path) {
 }
 
 /// Newest first. File names are timestamps, so name order is age order.
-pub fn history(video: bool) -> Vec<PathBuf> {
-    let dir = if video { video_dir() } else { output_dir() };
-    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+pub fn history(media: Media) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(media.dir())
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            matches!(p.extension().and_then(|e| e.to_str()), Some("svg" | "png" | "jpg" | "webp" | "mp4"))
+            Media::of(p) == media
+                && matches!(p.extension().and_then(|e| e.to_str()), Some("svg" | "png" | "jpg" | "webp" | "mp4" | "wav" | "mp3" | "ogg"))
         })
         .collect();
     files.sort_by(|a, b| b.file_name().cmp(&a.file_name()));

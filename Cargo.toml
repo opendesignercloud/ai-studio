@@ -1,6 +1,6 @@
 [package]
 name = "aistudio"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "A desktop front end for prompting AI models: SVG, images and video from Google Gemini or local models."
 license = "MIT OR Apache-2.0"
@@ -28,3 +28,7 @@ winresource = "0.1"
 [profile.release]
 lto = "thin"
 strip = true
+
+# In-app video playback uses the system web view (not supported on Linux yet).
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+wry = "0.58"

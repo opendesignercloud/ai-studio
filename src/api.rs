@@ -55,6 +55,8 @@ pub struct Request {
 pub struct Picture {
     pub ext: &'static str,
     pub bytes: Vec<u8>,
+    /// Lyrics or other text returned with the file.
+    pub notes: String,
 }
 
 fn agent(seconds: u64) -> ureq::Agent {
@@ -98,7 +100,7 @@ fn picture(mime: &str, bytes: Vec<u8>) -> Picture {
     } else {
         "png"
     };
-    Picture { ext, bytes }
+    Picture { ext, bytes, notes: String::new() }
 }
 
 fn decode(data: &Value) -> Result<Vec<u8>, String> {
@@ -314,7 +316,7 @@ pub fn generate_video(req: &VideoRequest) -> Result<Picture, String> {
         .collect();
     let part = content.iter().find(|c| c["type"] == "video");
     match part {
-        Some(p) if p["data"].is_string() => Ok(Picture { ext: "mp4", bytes: decode(&p["data"])? }),
+        Some(p) if p["data"].is_string() => Ok(Picture { ext: "mp4", bytes: decode(&p["data"])?, notes: String::new() }),
         Some(p) if p["uri"].is_string() => {
             // Google-hosted file instead of inline data.
             let mut res = agent(600)
@@ -328,11 +330,129 @@ pub fn generate_video(req: &VideoRequest) -> Result<Picture, String> {
                 .limit(1024 * 1024 * 1024)
                 .read_to_vec()
                 .map_err(|e| format!("Could not download the video: {e}"))?;
-            Ok(Picture { ext: "mp4", bytes })
+            Ok(Picture { ext: "mp4", bytes, notes: String::new() })
         }
         _ => {
             let text: Vec<&str> = content.iter().filter_map(|c| c["text"].as_str()).collect();
             Err(format!("No video came back. {}", text.join(" ")))
         }
     }
+}
+
+// ── Audio ────────────────────────────────────────────────────────────────────
+
+pub struct AudioModel {
+    pub label: &'static str,
+    pub id: &'static str,
+    /// Music (Lyria) rather than speech.
+    pub music: bool,
+}
+
+pub const AUDIO_MODELS: &[AudioModel] = &[
+    AudioModel { label: "Gemini 3.8 Flash TTS", id: "gemini-3.8-flash-tts", music: false },
+    AudioModel { label: "Gemini 3.8 Flash-Lite TTS", id: "gemini-3.8-flash-lite-tts", music: false },
+    AudioModel { label: "Lyria 3.5 (song)", id: "lyria-3.5", music: true },
+    AudioModel { label: "Lyria 3 Clip (30 s)", id: "lyria-3-clip-preview", music: true },
+];
+
+/// The prebuilt Gemini voices and how Google describes each.
+pub const VOICES: &[(&str, &str)] = &[
+    ("Zephyr", "Bright"), ("Puck", "Upbeat"), ("Charon", "Informative"), ("Kore", "Firm"),
+    ("Fenrir", "Excitable"), ("Leda", "Youthful"), ("Orus", "Firm"), ("Aoede", "Breezy"),
+    ("Callirrhoe", "Easy-going"), ("Autonoe", "Bright"), ("Enceladus", "Breathy"), ("Iapetus", "Clear"),
+    ("Umbriel", "Easy-going"), ("Algieba", "Smooth"), ("Despina", "Smooth"), ("Erinome", "Clear"),
+    ("Algenib", "Gravelly"), ("Rasalgethi", "Informative"), ("Laomedeia", "Upbeat"), ("Achernar", "Soft"),
+    ("Alnilam", "Firm"), ("Schedar", "Even"), ("Gacrux", "Mature"), ("Pulcherrima", "Forward"),
+    ("Achird", "Friendly"), ("Zubenelgenubi", "Casual"), ("Vindemiatrix", "Gentle"), ("Sadachbia", "Lively"),
+    ("Sadaltager", "Knowledgeable"), ("Sulafat", "Warm"),
+];
+
+pub struct AudioRequest {
+    pub key: String,
+    pub model: &'static AudioModel,
+    pub prompt: String,
+    /// Speech only.
+    pub voice: String,
+    /// Speech only: how to deliver it ("cheerful", "whispering").
+    pub style: String,
+    /// Music only: a picture to draw inspiration from.
+    pub image: Option<Reference>,
+}
+
+/// Raw 16-bit mono PCM at 24 kHz, which is how Gemini streams speech, needs a WAV header to play.
+fn wav_from_pcm(pcm: &[u8], rate: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pcm.len() + 44);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+pub fn generate_audio(req: &AudioRequest) -> Result<Picture, String> {
+    let mut post = agent(600).post(format!("{GEMINI}/interactions")).header("x-goog-api-key", &req.key);
+    let body = if req.model.music {
+        post = post.header("Api-Revision", "2026-05-20");
+        let input = match &req.image {
+            Some(r) => json!([
+                { "type": "image", "mime_type": r.mime, "data": B64.encode(&r.bytes) },
+                { "type": "text", "text": req.prompt },
+            ]),
+            None => json!(req.prompt),
+        };
+        json!({ "model": req.model.id, "input": input })
+    } else {
+        let mut text = json!({ "type": "text", "text": req.prompt });
+        if !req.style.trim().is_empty() {
+            text["annotations"] = json!([{ "type": "speech_metadata", "style": req.style.trim() }]);
+        }
+        json!({
+            "model": req.model.id,
+            "input": [{ "type": "user_input", "content": [text] }],
+            "response_format": { "type": "audio" },
+            "generation_config": { "speech_config": [{ "voice": req.voice }] },
+        })
+    };
+    let res = post.send_json(&body).map_err(|e| format!("Request failed: {e}"))?;
+    let data = read_reply(res)?;
+
+    let content: Vec<&Value> = data["steps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["type"] == "model_output")
+        .flat_map(|s| s["content"].as_array().into_iter().flatten())
+        .collect();
+    let notes: Vec<&str> = content.iter().filter(|c| c["type"] == "text").filter_map(|c| c["text"].as_str()).collect();
+    let Some(part) = content.iter().find(|c| c["type"] == "audio" && c["data"].is_string()) else {
+        return Err(format!("No audio came back. {}", notes.join(" ")));
+    };
+    let mime = part["mime_type"].as_str().unwrap_or("audio/wav").to_ascii_lowercase();
+    let bytes = decode(&part["data"])?;
+    let notes = if req.model.music { notes.join("\n") } else { String::new() };
+    if mime.contains("l16") || mime.contains("pcm") {
+        let rate = part["sample_rate"].as_u64().unwrap_or(24000) as u32;
+        return Ok(Picture { ext: "wav", bytes: wav_from_pcm(&bytes, rate), notes });
+    }
+    let ext = if mime.contains("mpeg") || mime.contains("mp3") {
+        "mp3"
+    } else if mime.contains("ogg") || mime.contains("opus") {
+        "ogg"
+    } else if mime.contains("wav") {
+        "wav"
+    } else if req.model.music {
+        "mp3" // Lyria's default
+    } else {
+        "wav"
+    };
+    Ok(Picture { ext, bytes, notes })
 }

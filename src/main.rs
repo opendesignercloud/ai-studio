@@ -2,16 +2,17 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod api;
+mod player;
 mod store;
 
-use api::{Kind, Reference, Request, Target, VideoRequest, GEMINI_MODELS, VIDEO_MODELS};
+use api::{Kind, Reference, Request, Target, VideoRequest, AUDIO_MODELS, GEMINI_MODELS, VIDEO_MODELS, VOICES};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use std::{
     path::{Path, PathBuf},
     sync::mpsc::{channel, Receiver},
     time::Instant,
 };
-use store::{Info, Settings};
+use store::{Info, Media, Settings};
 
 const BG: Color32 = Color32::from_rgb(5, 5, 5);
 const CARD: Color32 = Color32::from_rgb(16, 16, 16);
@@ -32,6 +33,7 @@ const STYLES: &[&str] = &[
 enum Tab {
     Image,
     Video,
+    Audio,
 }
 
 impl Tab {
@@ -39,6 +41,15 @@ impl Tab {
         match self {
             Tab::Image => "Image",
             Tab::Video => "Video",
+            Tab::Audio => "Audio",
+        }
+    }
+
+    fn media(self) -> Media {
+        match self {
+            Tab::Image => Media::Image,
+            Tab::Video => Media::Video,
+            Tab::Audio => Media::Audio,
         }
     }
 }
@@ -55,6 +66,10 @@ struct Advanced {
     strength: u32,
     lora: String,
     lora_weight: String,
+    /// Audio: how speech should be delivered.
+    delivery: String,
+    /// Audio: music without vocals.
+    instrumental: bool,
 }
 
 impl Default for Advanced {
@@ -71,6 +86,8 @@ impl Default for Advanced {
             strength: 50,
             lora: String::new(),
             lora_weight: "1.0".into(),
+            delivery: String::new(),
+            instrumental: false,
         }
     }
 }
@@ -96,7 +113,7 @@ enum Event {
 struct Job {
     rx: Receiver<Event>,
     started: Instant,
-    video: bool,
+    media: Media,
 }
 
 struct App {
@@ -105,18 +122,23 @@ struct App {
     tab: Tab,
     image: Pane,
     video: Pane,
+    audio: Pane,
     advanced: Advanced,
     show_advanced: bool,
     local_models: Vec<String>,
     local_rx: Option<Receiver<Result<Vec<String>, String>>>,
     job: Option<Job>,
     error: String,
+    notice: String,
+    server: Option<player::Server>,
+    player: Option<player::Player>,
     #[cfg(target_os = "macos")]
     _menu: muda::Menu,
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const SITE: &str = "https://opendesignercloud.com";
+const STOCK: &str = "https://opendesignercloud.com/stock/";
 const LINKS: &[(&str, &str, &str)] = &[
     ("help-ai-studio", "AI Studio", "https://opendesignercloud.com/ai-studio"),
     ("help-odc", "Open Designer Cloud", SITE),
@@ -153,6 +175,17 @@ fn reveal(path: &Path) {
 #[cfg(target_os = "macos")]
 fn open_in_app(app: &str, path: &Path) {
     let _ = std::process::Command::new("open").args(["-a", app]).arg(path).spawn();
+}
+
+/// FilmCraft cannot be handed a movie, so launch it and show the file to drag in.
+fn send_to_filmcraft(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").args(["-a", "FilmCraft"]).spawn();
+        reveal(path);
+    }
+    #[cfg(not(target_os = "macos"))]
+    reveal(path);
 }
 
 fn file_uri(path: &Path) -> String {
@@ -269,14 +302,18 @@ impl App {
             settings: Settings::load(),
             draft: None,
             tab: Tab::Image,
-            image: Pane { history: store::history(false), ..Pane::default() },
-            video: Pane { history: store::history(true), ..Pane::default() },
+            image: Pane { history: store::history(Media::Image), ..Pane::default() },
+            video: Pane { history: store::history(Media::Video), ..Pane::default() },
+            audio: Pane { history: store::history(Media::Audio), ..Pane::default() },
             advanced: Advanced::default(),
             show_advanced: false,
             local_models: Vec::new(),
             local_rx: None,
             job: None,
             error: String::new(),
+            notice: String::new(),
+            server: None,
+            player: None,
             #[cfg(target_os = "macos")]
             _menu: build_menu(),
         };
@@ -290,6 +327,30 @@ impl App {
         match self.tab {
             Tab::Image => &mut self.image,
             Tab::Video => &mut self.video,
+            Tab::Audio => &mut self.audio,
+        }
+    }
+
+    fn pane_for(&mut self, media: Media) -> &mut Pane {
+        match media {
+            Media::Image => &mut self.image,
+            Media::Video => &mut self.video,
+            Media::Audio => &mut self.audio,
+        }
+    }
+
+    /// Starts playing a clip inside the window, or in the system player if that isn't possible.
+    fn play(&mut self, frame: &eframe::Frame, path: &Path, rect: egui::Rect) {
+        if self.server.is_none() {
+            self.server = player::Server::start().ok();
+        }
+        let opened = match &self.server {
+            Some(server) => player::Player::open(frame, &server.serve(path), path, rect),
+            None => Err("Could not start the video server.".to_owned()),
+        };
+        match opened {
+            Ok(p) => self.player = Some(p),
+            Err(_) => open_default(path),
         }
     }
 
@@ -331,8 +392,9 @@ impl App {
         for event in events {
             match event {
                 Event::Saved(path) => {
-                    self.image.history = store::history(false);
-                    self.video.history = store::history(true);
+                    self.image.history = store::history(Media::Image);
+                    self.video.history = store::history(Media::Video);
+                    self.audio.history = store::history(Media::Audio);
                     self.select(path);
                 }
                 Event::Failed(e) => self.error = e,
@@ -344,8 +406,8 @@ impl App {
     /// Shows a file in the pane it belongs to.
     fn select(&mut self, path: PathBuf) {
         let info = store::info(&path);
-        let pane = if store::is_video(&path) { &mut self.video } else { &mut self.image };
-        pane.selected = Some((path, info));
+        let media = Media::of(&path);
+        self.pane_for(media).selected = Some((path, info));
     }
 
     fn generate(&mut self, ctx: &egui::Context) {
@@ -354,13 +416,14 @@ impl App {
         }
         self.error.clear();
         let video = self.tab == Tab::Video;
+        let audio = self.tab == Tab::Audio;
         let typed = self.pane().prompt.trim().to_owned();
         if typed.is_empty() {
             self.error = "Enter a prompt.".into();
             return;
         }
         let s = self.settings.clone();
-        let local = s.use_local && !video;
+        let local = s.use_local && !video && !audio;
         if !local && s.gemini_key.trim().is_empty() {
             self.error = "Add your Google Gemini API key in Settings.".into();
             self.draft = Some(s);
@@ -388,7 +451,29 @@ impl App {
 
         // One closure per picture or clip, so a batch just repeats it.
         type Make = Box<dyn Fn(i64) -> Result<api::Picture, String> + Send>;
-        let (make, info): (Make, Info) = if video {
+        let (make, info): (Make, Info) = if audio {
+            let model = &AUDIO_MODELS[s.audio_model.min(AUDIO_MODELS.len() - 1)];
+            let mut text = typed.clone();
+            if model.music && a.instrumental {
+                text += "\n\nInstrumental only, no vocals.";
+            }
+            let voice = s.audio_voice.clone();
+            let request = api::AudioRequest {
+                key: s.gemini_key.trim().to_owned(),
+                model,
+                prompt: text,
+                voice: voice.clone(),
+                style: a.delivery.trim().to_owned(),
+                image: if model.music { self.audio.reference.clone() } else { None },
+            };
+            let info = Info {
+                prompt: typed,
+                model: model.label.to_owned(),
+                aspect: if model.music { String::new() } else { voice },
+                notes: String::new(),
+            };
+            (Box::new(move |_| api::generate_audio(&request)), info)
+        } else if video {
             let model = VIDEO_MODELS[0];
             let (image, clip) = (self.video.reference.clone(), self.video.clip.clone());
             let request = VideoRequest {
@@ -405,6 +490,7 @@ impl App {
                 prompt: typed,
                 model: model.0.to_owned(),
                 aspect: format!("{} · {}s · {}", s.video_aspect, s.video_seconds, s.video_resolution),
+                notes: String::new(),
             };
             (Box::new(move |_| api::generate_video(&request)), info)
         } else {
@@ -417,7 +503,7 @@ impl App {
                 (t, m.label.to_owned())
             };
             let request = Request { target, prompt, aspect: s.aspect.clone(), reference: self.image.reference.clone(), seed, size };
-            let info = Info { prompt: typed, model: model_name, aspect: s.aspect.clone() };
+            let info = Info { prompt: typed, model: model_name, aspect: s.aspect.clone(), notes: String::new() };
             (
                 Box::new(move |offset| {
                     let mut req = request.clone();
@@ -433,6 +519,8 @@ impl App {
         std::thread::spawn(move || {
             for i in 0..count {
                 let result = make(i64::from(i)).and_then(|p| {
+                    let mut info = info.clone();
+                    info.notes = p.notes.clone();
                     let path = store::save_picture(p.ext, &p.bytes, &info).map_err(|e| format!("Could not save: {e}"))?;
                     if p.ext == "mp4" {
                         store::make_thumb(&path);
@@ -452,7 +540,7 @@ impl App {
             let _ = tx.send(Event::Done);
             ctx.request_repaint();
         });
-        self.job = Some(Job { rx, started: Instant::now(), video });
+        self.job = Some(Job { rx, started: Instant::now(), media: self.tab.media() });
     }
 
     /// `clip` picks a video file for the Video tab, otherwise an image.
@@ -481,9 +569,10 @@ impl App {
             for path in &pane.history[rows] {
                 ui.vertical_centered(|ui| {
                     let (rect, response) = ui.allocate_exact_size(Vec2::splat(76.0), egui::Sense::click());
-                    ui.painter().rect_filled(rect, 12, if tab == Tab::Video { Color32::BLACK } else { Color32::WHITE });
+                    ui.painter().rect_filled(rect, 12, if tab == Tab::Image { Color32::WHITE } else { Color32::BLACK });
                     match store::preview(path) {
                         Some(p) => egui::Image::new(file_uri(&p)).corner_radius(12).paint_at(ui, rect.shrink(1.0)),
+                        None if tab == Tab::Audio => audio_bars(ui, rect),
                         None => {
                             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "▶", egui::FontId::proportional(24.0), DIM);
                         }
@@ -510,19 +599,19 @@ impl App {
             match trash::delete(&path) {
                 Ok(()) => {
                     store::remove(&path);
-                    let video = store::is_video(&path);
-                    let pane = if video { &mut self.video } else { &mut self.image };
+                    let media = Media::of(&path);
+                    let pane = self.pane_for(media);
                     if pane.selected.as_ref().is_some_and(|(p, _)| *p == path) {
                         pane.selected = None;
                     }
-                    pane.history = store::history(video);
+                    pane.history = store::history(media);
                 }
                 Err(e) => self.error = format!("Could not delete: {e}"),
             }
         }
     }
 
-    fn result_view(&mut self, ui: &mut egui::Ui) {
+    fn result_view(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         let tab = self.tab;
         let Some((path, info)) = self.pane().selected.clone() else {
             ui.add_space(70.0);
@@ -530,12 +619,17 @@ impl App {
             ui.label(RichText::new(match tab {
                 Tab::Image => "Create artwork with AI: SVG and images from a prompt",
                 Tab::Video => "Animate images into AI videos from a prompt",
+                Tab::Audio => "Turn text into speech, or describe music to compose",
             }).color(DIM));
             ui.add_space(50.0);
             return;
         };
-        let video = store::is_video(&path);
+        let media = Media::of(&path);
+        let video = media == Media::Video;
+        let audio = media == Media::Audio;
         let max = Vec2::new(ui.available_width(), (ui.ctx().content_rect().height() - 360.0).max(260.0));
+        let mut video_rect = None;
+        let mut start_play = false;
         match store::preview(&path) {
             Some(shown) => {
                 let image = egui::Image::new(file_uri(&shown)).max_size(max).corner_radius(8);
@@ -547,9 +641,10 @@ impl App {
                         ui.painter().rect_filled(rect, 8, Color32::WHITE); // transparent art stays visible
                         image.paint_at(ui, rect);
                         if video {
-                            play_badge(ui, rect);
-                            if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                open_default(&path);
+                            video_rect = Some(rect);
+                            if self.player.is_none() {
+                                play_badge(ui, rect);
+                                start_play = response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                             }
                         }
                     }
@@ -562,20 +657,37 @@ impl App {
                 }
             }
             None => {
-                let (rect, response) = ui.allocate_exact_size(Vec2::new(max.x.min(640.0), 360.0), egui::Sense::click());
+                let height = if audio { 150.0 } else { 360.0 };
+                let (rect, response) = ui.allocate_exact_size(Vec2::new(max.x.min(640.0), height), egui::Sense::click());
                 ui.painter().rect_filled(rect, 8, Color32::BLACK);
-                play_badge(ui, rect);
-                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                    open_default(&path);
+                if audio {
+                    audio_bars(ui, rect);
+                }
+                video_rect = Some(rect);
+                if self.player.is_none() {
+                    play_badge(ui, rect);
+                    start_play = response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
                 }
             }
         }
+        let playing = self.player.is_some();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_owned();
-        ui.label(RichText::new(format!("{} · {} · {}", ext.to_uppercase(), info.model, info.aspect)).color(DIM));
+        let line = [ext.to_uppercase(), info.model.clone(), info.aspect.clone()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ");
+        ui.label(RichText::new(line).color(DIM));
+        if !info.notes.trim().is_empty() {
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().id_salt("notes").max_height(130.0).show(ui, |ui| {
+                ui.label(RichText::new(info.notes.trim()).color(Color32::from_gray(200)));
+            });
+        }
         ui.horizontal(|ui| {
             ui.add_space((ui.available_width() - 520.0).max(0.0) / 2.0);
-            if video && ui.add(pill("Play")).clicked() {
-                open_default(&path);
+            if (video || audio) && ui.add(pill(if playing { "Stop" } else { "Play" })).clicked() {
+                if playing {
+                    self.player = None;
+                } else {
+                    start_play = true;
+                }
             }
             if ui.add(pill("Save As…")).clicked() {
                 if let Some(dest) = rfd::FileDialog::new().set_file_name(format!("artwork.{ext}")).save_file() {
@@ -586,9 +698,21 @@ impl App {
             }
             #[cfg(target_os = "macos")]
             {
-                let editor = if video { "FilmCraft" } else if ext == "svg" { "VectorCraft" } else { "PhotoCraft" };
-                if ui.add(pill(format!("Open in {editor}"))).clicked() {
-                    open_in_app(editor, &path);
+                if video {
+                    // FilmCraft only opens its own projects, so it gets the file by drag and drop.
+                    if ui.add(pill("Send to FilmCraft")).on_hover_text("Opens FilmCraft and shows the file in Finder to drag into the Project bin").clicked() {
+                        send_to_filmcraft(&path);
+                        self.notice = "FilmCraft is opening. Drag the selected file from Finder into its Project bin.".into();
+                    }
+                } else if audio {
+                    if ui.add(pill("Open in SoundCraft")).clicked() {
+                        open_in_app("SoundCraft", &path);
+                    }
+                } else {
+                    let editor = if ext == "svg" { "VectorCraft" } else { "PhotoCraft" };
+                    if ui.add(pill(format!("Open in {editor}"))).clicked() {
+                        open_in_app(editor, &path);
+                    }
                 }
             }
             if ui.add(pill(if cfg!(target_os = "macos") { "Show in Finder" } else { "Show in Folder" })).clicked() {
@@ -601,21 +725,42 @@ impl App {
                 self.pane().selected = None;
             }
         });
+        if let Some(rect) = video_rect {
+            if start_play && self.player.is_none() {
+                self.play(frame, &path, rect);
+            }
+            if let Some(p) = &self.player {
+                let visible = ui.clip_rect().contains_rect(rect);
+                p.place(rect.intersect(ui.clip_rect()), visible);
+            }
+        }
         ui.add_space(14.0);
     }
 
     fn prompt_card(&mut self, ui: &mut egui::Ui) {
         let video = self.tab == Tab::Video;
+        let audio = self.tab == Tab::Audio;
+        let amodel = &AUDIO_MODELS[self.settings.audio_model.min(AUDIO_MODELS.len() - 1)];
+        let music = audio && amodel.music;
         card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_top(|ui| {
-                if ui.add(pill("⬆")).on_hover_text(if video { "Attach a start image" } else { "Attach a reference image" }).clicked() {
+                let tip = if video { "Attach a start image" } else if audio { "Attach an image to inspire the music" } else { "Attach a reference image" };
+                if (!audio || music) && ui.add(pill("⬆")).on_hover_text(tip).clicked() {
                     self.attach(false);
                 }
                 if video && ui.add(pill("▶")).on_hover_text("Attach a video to edit or extend (15 seconds or less)").clicked() {
                     self.attach(true);
                 }
-                let hint = if video { "Describe the video you want to create" } else { "Describe the image you want to create" };
+                let hint = if video {
+                    "Describe the video you want to create"
+                } else if music {
+                    "Describe the music you want to create (genre, mood, instruments, lyrics)"
+                } else if audio {
+                    "Type the words to be spoken"
+                } else {
+                    "Describe the image you want to create"
+                };
                 ui.add(
                     egui::TextEdit::multiline(&mut self.pane().prompt)
                         .hint_text(hint)
@@ -643,9 +788,10 @@ impl App {
             ui.separator();
             ui.horizontal(|ui| {
                 let before = self.settings.clone();
-                let api_button = ui.add_enabled(!video, pill(if self.settings.use_local && !video { "💻 Local" } else { "☁ API" }));
-                if video {
-                    api_button.on_disabled_hover_text("Video uses the Google Gemini API. There are no local video models yet.");
+                let online_only = video || audio;
+                let api_button = ui.add_enabled(!online_only, pill(if self.settings.use_local && !online_only { "💻 Local" } else { "☁ API" }));
+                if online_only {
+                    api_button.on_disabled_hover_text("Video and audio use the Google Gemini API. There are no local models for them yet.");
                 } else if api_button.on_hover_text("Switch between online and local models").clicked() {
                     self.settings.use_local = !self.settings.use_local;
                     self.error.clear();
@@ -653,7 +799,21 @@ impl App {
                         self.refresh_local_models(ui.ctx());
                     }
                 }
-                if video {
+                if audio {
+                    egui::ComboBox::from_id_salt("audio-model").selected_text(amodel.label).width(190.0).show_ui(ui, |ui| {
+                        for (i, m) in AUDIO_MODELS.iter().enumerate() {
+                            ui.selectable_value(&mut self.settings.audio_model, i, m.label);
+                        }
+                    });
+                    if !music {
+                        let shown = VOICES.iter().find(|v| v.0 == self.settings.audio_voice).map_or(self.settings.audio_voice.clone(), |v| format!("{} ({})", v.0, v.1));
+                        egui::ComboBox::from_id_salt("audio-voice").selected_text(shown).width(170.0).show_ui(ui, |ui| {
+                            for (name, tone) in VOICES {
+                                ui.selectable_value(&mut self.settings.audio_voice, (*name).to_owned(), format!("{name} ({tone})"));
+                            }
+                        });
+                    }
+                } else if video {
                     egui::ComboBox::from_id_salt("video-model").selected_text(VIDEO_MODELS[0].0).width(190.0).show_ui(ui, |ui| {
                         for (label, _) in VIDEO_MODELS {
                             let _ = ui.selectable_label(true, *label);
@@ -689,7 +849,7 @@ impl App {
                         }
                     });
                 }
-                if !video {
+                if !video && !audio {
                     egui::ComboBox::from_id_salt("aspect").selected_text(&self.settings.aspect).width(60.0).show_ui(ui, |ui| {
                         for a in ASPECTS {
                             ui.selectable_value(&mut self.settings.aspect, (*a).to_owned(), *a);
@@ -700,8 +860,8 @@ impl App {
                     self.show_advanced = !self.show_advanced;
                 }
                 let s = &self.settings;
-                let changed = (s.use_local, s.gemini_model, &s.local_model, &s.aspect, &s.video_aspect, &s.video_resolution, s.video_seconds)
-                    != (before.use_local, before.gemini_model, &before.local_model, &before.aspect, &before.video_aspect, &before.video_resolution, before.video_seconds);
+                let changed = (s.use_local, s.gemini_model, &s.local_model, &s.aspect, &s.video_aspect, &s.video_resolution, s.video_seconds, s.audio_model, &s.audio_voice)
+                    != (before.use_local, before.gemini_model, &before.local_model, &before.aspect, &before.video_aspect, &before.video_resolution, before.video_seconds, before.audio_model, &before.audio_voice);
                 if changed {
                     self.save_settings();
                 }
@@ -720,6 +880,10 @@ impl App {
     }
 
     fn advanced_card(&mut self, ui: &mut egui::Ui) {
+        let audio = self.tab == Tab::Audio;
+        if audio {
+            return self.audio_advanced(ui);
+        }
         let video = self.tab == Tab::Video;
         let local = self.settings.use_local && !video;
         let svg = !local && !video && GEMINI_MODELS[self.settings.gemini_model.min(GEMINI_MODELS.len() - 1)].kind == Kind::GeminiSvg;
@@ -788,6 +952,40 @@ impl App {
         }
     }
 
+    fn audio_advanced(&mut self, ui: &mut egui::Ui) {
+        let music = AUDIO_MODELS[self.settings.audio_model.min(AUDIO_MODELS.len() - 1)].music;
+        let a = &mut self.advanced;
+        let mut close = false;
+        card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Advanced Options").strong().size(15.0).color(Color32::WHITE));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = ui.button("×").clicked());
+                });
+                ui.separator();
+                if music {
+                    ui.checkbox(&mut a.instrumental, "Instrumental only (no vocals)");
+                } else {
+                    label(ui, "DELIVERY STYLE");
+                    ui.add(egui::TextEdit::singleline(&mut a.delivery).hint_text("e.g., cheerful, whispering, calm news anchor").desired_width(f32::INFINITY).margin(Margin::same(10)));
+                }
+                label(ui, "BATCH COUNT");
+                ui.add(egui::Slider::new(&mut a.batch, 1..=4));
+                ui.add_space(6.0);
+                let note = if music {
+                    "Length, tempo and lyrics are controlled by your prompt. Lyria 3.5 makes a full song, Lyria 3 Clip makes 30 seconds."
+                } else {
+                    "Up to two speakers: write the dialogue as \"Name: line\" lines. Delivery style is applied to the whole text."
+                };
+                ui.label(RichText::new(note).size(11.0).color(DIM));
+            });
+        });
+        if close {
+            self.show_advanced = false;
+        }
+    }
+
     fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.draft.take() else { return };
         let (mut save, mut cancel) = (false, false);
@@ -803,6 +1001,7 @@ impl App {
             label(ui, "OUTPUT FOLDERS");
             ui.label(format!("Images: {}", store::output_dir().display()));
             ui.label(format!("Videos: {}", store::video_dir().display()));
+            ui.label(format!("Audio: {}", store::audio_dir().display()));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 save = ui.add(pill("Save")).clicked();
@@ -822,6 +1021,20 @@ impl App {
     }
 }
 
+/// Decorative equaliser bars, standing in for a picture on audio files.
+fn audio_bars(ui: &egui::Ui, rect: egui::Rect) {
+    let n = ((rect.width() / 14.0) as usize).clamp(5, 40);
+    let step = rect.width() * 0.7 / n as f32;
+    let left = rect.center().x - step * n as f32 / 2.0;
+    for i in 0..n {
+        let t = i as f32 * 0.9;
+        let h = rect.height() * (0.18 + 0.32 * ((t.sin() + (t * 0.43).cos()).abs() / 2.0));
+        let x = left + step * (i as f32 + 0.5);
+        let bar = egui::Rect::from_center_size(egui::pos2(x, rect.center().y), Vec2::new(step * 0.5, h));
+        ui.painter().rect_filled(bar, 3, ACCENT.gamma_multiply(0.7));
+    }
+}
+
 /// A play triangle in a circle, centred on `rect`.
 fn play_badge(ui: &egui::Ui, rect: egui::Rect) {
     let c = rect.center();
@@ -834,9 +1047,26 @@ fn play_badge(ui: &egui::Ui, rect: egui::Rect) {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll();
+        // The video is a native view floating over the window, so it must go whenever
+        // something else should be on top, or the clip it shows is no longer selected.
+        if let Some(p) = &self.player {
+            let still_shown = self.draft.is_none()
+                && Media::of(&p.path) == self.tab.media()
+                && match self.tab {
+                    Tab::Video => &self.video,
+                    Tab::Audio => &self.audio,
+                    Tab::Image => &self.image,
+                }
+                .selected
+                .as_ref()
+                .is_some_and(|(path, _)| *path == p.path);
+            if !still_shown {
+                self.player = None;
+            }
+        }
         if self.draft.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)) {
             self.generate(&ctx);
         }
@@ -850,7 +1080,7 @@ impl eframe::App for App {
                     open_url(SITE);
                 }
                 ui.add_space(14.0);
-                for tab in [Tab::Image, Tab::Video] {
+                for tab in [Tab::Image, Tab::Video, Tab::Audio] {
                     let active = self.tab == tab;
                     let text = RichText::new(tab.name()).strong().size(15.0).color(if active { Color32::WHITE } else { DIM });
                     let response = ui.add(egui::Label::new(text).sense(egui::Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -864,23 +1094,28 @@ impl eframe::App for App {
                     }
                     ui.add_space(14.0);
                 }
+                let stock = ui.add(egui::Label::new(RichText::new("Stock").strong().size(15.0).color(DIM)).sense(egui::Sense::click()));
+                if stock.on_hover_text("Open the Open Designer Cloud stock library in your browser").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    open_url(STOCK);
+                }
+                // Help sits after Stock in the window on every platform (macOS also has it in the menu bar).
+                ui.add_space(14.0);
+                let help_label = egui::Button::new(RichText::new("Help").strong().size(15.0).color(DIM)).frame(false);
+                egui::containers::menu::MenuButton::from_button(help_label).ui(ui, |ui| {
+                    for (_, title, url) in LINKS {
+                        if ui.button(*title).clicked() {
+                            open_url(url);
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.add_enabled(false, egui::Button::new(format!("Version {VERSION}")));
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(8.0);
                     if ui.add(pill("⚙")).on_hover_text("Settings").clicked() {
                         self.draft = Some(self.settings.clone());
                     }
-                    // macOS has the real Help menu in the menu bar; elsewhere it lives here.
-                    #[cfg(not(target_os = "macos"))]
-                    ui.menu_button("Help", |ui| {
-                        for (_, title, url) in LINKS {
-                            if ui.button(*title).clicked() {
-                                open_url(url);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.add_enabled(false, egui::Button::new(format!("Version {VERSION}")));
-                    });
                 });
             });
         });
@@ -890,19 +1125,26 @@ impl eframe::App for App {
                 ui.vertical_centered(|ui| {
                     ui.set_max_width(width);
                     ui.add_space(16.0);
-                    self.result_view(ui);
+                    self.result_view(ui, frame);
                     self.prompt_card(ui);
                     ui.add_space(12.0);
                     if let Some(job) = &self.job {
                         ui.horizontal(|ui| {
                             ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
                             ui.spinner();
-                            let note = if job.video { "  (videos can take a few minutes)" } else { "" };
+                            let note = match job.media {
+                                Media::Video => "  (videos can take a few minutes)",
+                                Media::Audio => "  (songs can take a minute)",
+                                Media::Image => "",
+                            };
                             ui.label(format!("Generating… {}s{note}", job.started.elapsed().as_secs()));
                         });
                         ctx.request_repaint_after(std::time::Duration::from_millis(500));
                     } else if self.error.is_empty() {
                         ui.label(RichText::new("Enter a prompt above and click Generate (⌘Return).").color(DIM));
+                    }
+                    if !self.notice.is_empty() && self.error.is_empty() {
+                        ui.label(RichText::new(&self.notice).color(DIM));
                     }
                     if !self.error.is_empty() {
                         ui.colored_label(Color32::from_rgb(255, 120, 110), &self.error);

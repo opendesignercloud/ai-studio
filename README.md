@@ -13,6 +13,8 @@ Made by [Open Designer Cloud](https://opendesignercloud.com). More at
   the other Nano Banana models return PNG or JPG. Local models through [Ollama](https://ollama.com)
   can write SVG too.
 - **Video tab:** Gemini Omni 1.2 Flash. Text to video, image to video, or edit and extend a short clip.
+- **Audio tab:** Gemini 3.8 Flash TTS (30 voices) for speech, Lyria 3.5 and Lyria 3 Clip for music. Plays in the app; open the file in SoundCraft (macOS).
+- **Stock:** opens the Open Designer Cloud stock library (photos, vectors, video, audio) in your browser, for reference files.
 - Aspect ratio, video length and resolution pickers, style presets, negative prompt and batch count.
 - A history strip of everything you generated. Right-click a thumbnail to move it to the Trash.
 - A reference image can be attached to a prompt.
@@ -39,9 +41,9 @@ The key is saved in plain text in the app's settings file (owner-readable only o
 - Windows: `%APPDATA%\AI Studio\settings.json`
 - Linux: `~/.config/AI Studio/settings.json`
 
-Generated files go to `Pictures/AI Studio` (images and SVG) and `Movies/AI Studio` (video).
+Generated files go to `Pictures/AI Studio` (images and SVG) `Movies/AI Studio` (video) and `Music/AI Studio` (audio).
 
-Gemini API use is billed by Google. Video is billed per second of output.
+Gemini API use is billed by Google. Video is billed per second of output, audio per song or per second of speech.
 
 ## Build from source
 
