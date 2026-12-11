@@ -160,6 +160,7 @@ pub struct Player {
     view: wry::WebView,
 }
 
+#[cfg(any(target_os = "macos", windows))]
 fn bounds(rect: eframe::egui::Rect) -> wry::Rect {
     wry::Rect {
         position: wry::dpi::LogicalPosition::new(rect.min.x as f64, rect.min.y as f64).into(),
