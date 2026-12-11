@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AI Studio
+Comment=Prompt AI models for SVG, images and video
+Exec=ai-studio
+Icon=ai-studio
+Categories=Graphics;
+Terminal=false
