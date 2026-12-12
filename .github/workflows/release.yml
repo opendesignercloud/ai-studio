@@ -37,7 +37,9 @@ jobs:
         with: { name: windows, path: dist/*.zip }
 
   linux:
-    runs-on: ubuntu-latest
+    # Built on the oldest runner on purpose: a binary needs a glibc at least as new as
+    # the one it was linked against, so an older build runs on more distributions.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
