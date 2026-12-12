@@ -189,6 +189,15 @@ fn send_to_filmcraft(path: &Path) {
 }
 
 fn file_uri(path: &Path) -> String {
+    // Windows wants file:///C:/dir/file. Without the third slash and with backslashes,
+    // the drive letter is read as a server name and the load fails as a network path.
+    #[cfg(windows)]
+    {
+        let p = path.display().to_string().replace('\\', "/");
+        let p = p.strip_prefix("//?/").unwrap_or(&p);
+        format!("file:///{p}")
+    }
+    #[cfg(not(windows))]
     format!("file://{}", path.display())
 }
 
