@@ -1171,6 +1171,7 @@ impl eframe::App for App {
 }
 
 fn main() -> eframe::Result {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180.0, 840.0])
